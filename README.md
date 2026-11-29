@@ -4,7 +4,7 @@
 
 ## 开始使用
 
-打开 [钥港 0.4.1](dist/0.4.1/KeyHarbor.app)，选择「打开密码库」或「新建密码库」。KDBX 文件选择器默认从 `~/KeyHarbor/` 开始，首次需要时会创建该目录。也可以在访达的「打开方式」中选择钥港。新库使用 KDBX 4.1 和 Argon2id。解锁支持主密码、密钥文件及两者组合。
+打开 [钥港 0.4.2](dist/0.4.2/KeyHarbor.app)，选择「打开密码库」或「新建密码库」。KDBX 文件选择器默认从 `~/KeyHarbor/` 开始，首次需要时会创建该目录。也可以在访达的「打开方式」中选择钥港。新库使用 KDBX 4.1 和 Argon2id。解锁支持主密码、密钥文件及两者组合。
 
 主密码默认隐藏。点击输入框右侧的眼睛可核对已输入的字符，再点一次即可隐藏。新建库时也可以单独核对确认密码。
 
@@ -17,7 +17,8 @@
 | 生成密码 | ⇧⌘G 或侧栏「密码生成器」可独立生成随机密码、易记口令和 PIN。编辑条目时点「生成… → 使用此密码」，保存后写入该条目 |
 | 检查密码健康 | 侧栏或「密码库 → 密码健康检查」。按重复、弱密码或已过期筛选，点击「查看条目」定位 |
 | 设置到期时间 | 编辑条目时打开「设置到期时间」，选择日期和时间。关闭开关后该条目不再到期 |
-| 复制密码 | ⇧⌘C，或点密码行的复制按钮 |
+| 复制、打开与大字显示 | ⌘B 复制用户名，⇧⌘C 复制密码，⇧⌘T 复制验证码，⌘U 打开网址，⌘Y 大字显示密码；也可在详情栏点击对应行或使用列表右键菜单 |
+| 移动与分组 | 将条目拖到侧栏「所有条目」或目标群组，或通过条目右键「移动到群组」调整所属群组 |
 | 一次性验证码 | 详情页「设置验证码…」支持 Base32 密钥、TOTP 设置链接和本地二维码图片。保存后在侧栏「验证码」查看关联条目。⇧⌘T 可复制当前条目的验证码 |
 | 自定义字段、附件 | 详情页的「更多操作」菜单。附件可从详情页导出到新文件 |
 | 找回旧密码 | 详情页底部「查看历史版本」可查看旧值或恢复一个版本 |
@@ -87,4 +88,4 @@ KEEPASSXC_TEST_DATA=/Volumes/github.com/keepassxreboot/keepassxc/tests/data \
 
 [KeyHarborKit](Sources/KeyHarborKit) 管理解锁会话、KDBX 读写、历史和回收站。[KeyHarbor](Sources/KeyHarbor) 包含窗口、快捷键和系统交互。后续个性化视图可以复用条目的稳定 UUID、受保护字段和统一保存入口。
 
-数据库格式由 KDBXKit 2.0.0 处理。文件修改检测、历史和回收站的交互参考了本地 KeePassXC 源码 `cd422365`。构建脚本会将随应用使用的第三方许可复制到应用资源目录。[KDBXKit 2.0.0](https://github.com/shadone/KDBXKit/tree/2.0.0) · [KeePassXC 数据库实现](https://github.com/keepassxreboot/keepassxc/blob/cd42236540c1cfca332c0f051d981acfdacf7b4e/src/core/Database.cpp)
+数据库格式由 [pysugar/KDBXKit](git@z.github.com:pysugar/KDBXKit.git)（基于 KDBXKit 2.0.0，锁定提交 `3df06dd`，包含 XML 密钥文件、RFC 4122 UUID 与 AES-KDF 修复）处理。文件修改检测、历史和回收站的交互参考了本地 KeePassXC 源码 `cd422365`。构建脚本会将随应用使用的第三方许可复制到应用资源目录。[上游 KDBXKit 2.0.0](https://github.com/shadone/KDBXKit/tree/2.0.0) · [KeePassXC 数据库实现](https://github.com/keepassxreboot/keepassxc/blob/cd42236540c1cfca332c0f051d981acfdacf7b4e/src/core/Database.cpp)
