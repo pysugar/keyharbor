@@ -17,10 +17,11 @@ enum LibrarySheet: Identifiable {
     case generator(UUID)
     case otp(EntryDetail)
     case recovery(UUID)
+    case largeType(id: UUID, title: String, value: String)
     var id: UUID {
         switch self {
         case .entry(let draft, _, _): draft.id
-        case .group(let id), .generator(let id), .recovery(let id): id
+        case .group(let id), .generator(let id), .recovery(let id), .largeType(let id, _, _): id
         case .otp(let detail): detail.row.id
         case .custom(let id, _), .history(let id, _), .health(let id, _): id
         }
@@ -69,6 +70,19 @@ final class LibraryModel {
     var canEdit: Bool { index != nil && index?.readOnlyReason == nil && !busy && sheet == nil }
     var canManageTouchID: Bool { touchIDEnrolled || (touchIDAvailable && session?.supportsTouchID == true) }
     var editableSelection: Bool { canEdit && detail?.row.inTrash == false && detail?.row.id == selection }
+    var canCopyUsername: Bool {
+        guard sheet == nil, let detail else { return false }
+        return !detail.row.username.isEmpty || detail.field("UserName")?.concealed == true
+    }
+    var canCopyPassword: Bool { sheet == nil && detail?.field("Password") != nil }
+    var canOpenWebsite: Bool {
+        guard sheet == nil, let detail else { return false }
+        if detail.row.openableURL != nil { return true }
+        if let field = detail.field("URL"), field.concealed {
+            return EntryRow.parseOpenableURL(field.reveal()) != nil
+        }
+        return false
+    }
     var sectionTitle: String {
         switch section {
         case .all: "所有条目"
@@ -341,6 +355,33 @@ final class LibraryModel {
         error = nil
         sheet = .entry(EntryDraft(detail: detail), new: false, focusTags: focusTags)
     }
+    func editEntry(_ id: UUID, focusTags: Bool = false) {
+        guard canEdit else { return }
+        if id == detail?.row.id, let detail, !detail.row.inTrash {
+            error = nil
+            sheet = .entry(EntryDraft(detail: detail), new: false, focusTags: focusTags)
+            return
+        }
+        guard let session, let row = index?.entries.first(where: { $0.id == id }), !row.inTrash else { return }
+        let token = epoch
+        Task {
+            do {
+                let loaded = try await session.detail(id)
+                guard token == epoch, canEdit, !loaded.row.inTrash else { return }
+                error = nil
+                sheet = .entry(EntryDraft(detail: loaded), new: false, focusTags: focusTags)
+            } catch {
+                if token == epoch { self.error = error.localizedDescription }
+            }
+        }
+    }
+    func moveEntry(_ id: UUID, to groupID: UUID) {
+        guard canEdit,
+              let row = index?.entries.first(where: { $0.id == id }),
+              !row.inTrash,
+              row.groupID != groupID else { return }
+        save(.move(entry: id, group: groupID))
+    }
     func newGroup() {
         guard canEdit, let parent = currentGroup else { return }
         error = nil
@@ -394,11 +435,21 @@ final class LibraryModel {
                     selection = draft.id
                 case .addGroup(let id, _, _): section = .group(id)
                 case .restore(let id): section = .all; query = ""; selection = id
+                case .move(let id, let groupID):
+                    query = ""
+                    if !visibleEntries.contains(where: { $0.id == id }) {
+                        section = groupID == updated.rootID ? .all : .group(groupID)
+                    }
+                    selection = id
                 default: break
                 }
                 reconcileSelection()
                 loadDetail()
-                announce(backupWarning ? "主库已保存，自动备份待确认" : "已保存并备份")
+                let message: String = switch change {
+                case .move: backupWarning ? "已移动条目，自动备份待确认" : "已移动到群组并备份"
+                default: backupWarning ? "主库已保存，自动备份待确认" : "已保存并备份"
+                }
+                announce(message)
             } catch {
                 if token == epoch { self.error = error.localizedDescription }
             }
@@ -418,11 +469,73 @@ final class LibraryModel {
         guard clipboard.copy(value, seconds: delay, validUntil: validUntil) else { return nil }
         return min(delay, validUntil.map { max(0, Int(ceil($0.timeIntervalSinceNow))) } ?? delay)
     }
-    func copyPassword() { if let field = detail?.field("Password") { copy(field) } }
-    func copyOTP() {
-        guard let detail, detail.row.id == selection else { return }
-        guard let code = detail.timeCode() else { announce("此验证码格式暂不支持"); return }
-        copyText(code.value, validUntil: code.validUntil)
+    private func withEntryDetail(_ id: UUID?, _ perform: @escaping @MainActor (EntryDetail) -> Void) {
+        let targetID = id ?? selection
+        guard let targetID else { return }
+        if let detail, detail.row.id == targetID {
+            perform(detail)
+            return
+        }
+        guard let session else { return }
+        let token = epoch
+        Task {
+            do {
+                let loaded = try await session.detail(targetID)
+                guard token == epoch else { return }
+                perform(loaded)
+            } catch {
+                if token == epoch { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    func copyUsername(_ id: UUID? = nil) {
+        withEntryDetail(id) { detail in
+            if let field = detail.field("UserName") {
+                let value = field.reveal()
+                if !value.isEmpty { self.copyText(value) }
+                else { self.announce("此条目未填写用户名") }
+            } else {
+                self.announce("此条目未填写用户名")
+            }
+        }
+    }
+
+    func copyPassword(_ id: UUID? = nil) {
+        withEntryDetail(id) { detail in
+            if let field = detail.field("Password") { self.copy(field) }
+            else { self.announce("此条目未设置密码") }
+        }
+    }
+
+    func copyOTP(_ id: UUID? = nil) {
+        withEntryDetail(id) { detail in
+            guard let code = detail.timeCode() else { self.announce("此验证码格式暂不支持"); return }
+            self.copyText(code.value, validUntil: code.validUntil)
+        }
+    }
+
+    func openWebsite(_ id: UUID? = nil) {
+        if let id, let row = index?.entries.first(where: { $0.id == id }), let url = row.openableURL {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        withEntryDetail(id) { detail in
+            if let url = detail.row.openableURL ?? detail.field("URL").flatMap({ EntryRow.parseOpenableURL($0.reveal()) }) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    func showLargeType(title: String, value: String) {
+        guard index != nil, sheet == nil, !value.isEmpty else { return }
+        error = nil
+        sheet = .largeType(id: UUID(), title: title, value: value)
+    }
+
+    func showLargeTypePassword() {
+        guard let detail, detail.row.id == selection, let field = detail.field("Password") else { return }
+        showLargeType(title: detail.row.title, value: field.reveal())
     }
     func showGenerator() {
         guard !busy, sheet == nil else { return }

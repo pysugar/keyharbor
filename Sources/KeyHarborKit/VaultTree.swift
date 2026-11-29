@@ -104,10 +104,33 @@ extension KDBXContent {
             }
         }
         visit(database.root.group, path: [], ancestors: [], trashed: false, searchable: true)
+        let groupByID = Dictionary(groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var activeCount = 0
+        var favoriteCount = 0
+        var otpCount = 0
+        var trashCount = 0
+        var groupCounts: [UUID: Int] = [:]
+        for row in entries {
+            if row.inTrash {
+                trashCount += 1
+            } else {
+                activeCount += 1
+                if row.favorite { favoriteCount += 1 }
+                if row.hasOTP { otpCount += 1 }
+                groupCounts[row.groupID, default: 0] += 1
+                if let group = groupByID[row.groupID] {
+                    for ancestor in group.ancestors {
+                        groupCounts[ancestor, default: 0] += 1
+                    }
+                }
+            }
+        }
         let name = database.meta.databaseName.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackName
         let reason = isBackup ? "这是加密备份。可在「从备份恢复」中另存为可编辑的密码库。" : readOnlyReason
         return VaultIndex(name: name, version: header.formatVersion.description, rootID: database.root.group.uuid,
-                          groups: groups, entries: entries, tags: VaultTag.summarize(entries), readOnlyReason: reason,
+                          groups: groups, groupByID: groupByID, entries: entries, tags: VaultTag.summarize(entries),
+                          activeCount: activeCount, favoriteCount: favoriteCount, otpCount: otpCount,
+                          trashCount: trashCount, groupCounts: groupCounts, readOnlyReason: reason,
                           canRecycle: database.meta.recycleBinEnabled != false,
                           canUpgrade: !isBackup && legacyFormatNotice != nil && parserWarnings.isEmpty)
     }
@@ -137,7 +160,7 @@ extension KDBXContent {
             var entry = KDBX.Entry(uuid: draft.id, times: .init(creationTime: now, lastModificationTime: now, lastAccessTime: now, locationChanged: now))
             try entry.update(draft, protection: database.meta.memoryProtection)
             root[path].entries.append(entry)
-        case .edit, .favorite, .recycle, .restore, .field, .setOTP, .attach, .restoreVersion:
+        case .edit, .favorite, .recycle, .restore, .move, .field, .setOTP, .attach, .restoreVersion:
             guard let id = change.entryID, let location = root.location(of: id) else { throw VaultError.missing }
             let restoring: Bool = if case .restore = change { true } else { false }
             let source = try groupPath(location.group, allowTrash: restoring)
@@ -194,6 +217,10 @@ extension KDBXContent {
             case .restore:
                 guard let bin = database.meta.recycleBinUUID, let binPath = root.path(to: bin), source.starts(with: binPath) else { throw VaultError.missing }
                 destination = original.previousParentGroup.flatMap { (try? groupPath($0)) != nil ? $0 : nil } ?? root.uuid
+            case .move(_, let targetGroupID):
+                _ = try groupPath(targetGroupID)
+                if targetGroupID == location.group { return }
+                destination = targetGroupID
             case .recycle:
                 guard database.meta.recycleBinEnabled != false else { throw VaultError.trashDisabled }
                 if let bin = database.meta.recycleBinUUID, root.path(to: bin) != nil {

@@ -8,6 +8,42 @@ public enum PasswordIssue: CaseIterable, Hashable, Sendable {
     case reused, weak, expired
 }
 
+public enum PasswordStrength: Int, Sendable, Comparable {
+    case veryWeak = 0, weak = 1, fair = 2, strong = 3, veryStrong = 4
+    public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    static func from(bits: Double) -> Self {
+        switch bits {
+        case ..<35: .veryWeak
+        case ..<55: .weak
+        case ..<75: .fair
+        case ..<100: .strong
+        default: .veryStrong
+        }
+    }
+
+    public static func evaluate(_ password: String) -> Self? {
+        guard !password.isEmpty, !isFieldReference(password) else { return nil }
+        var copy = password
+        return copy.withUTF8 { buffer in
+            guard let base = buffer.baseAddress else { return nil }
+            return .from(bits: passwordEntropyBits(UnsafeRawBufferPointer(start: base, count: buffer.count)))
+        }
+    }
+}
+
+public extension VaultField {
+    /// Evaluate password strength directly over protected bytes via zxcvbn,
+    /// returning nil for empty values or KeePass `{REF:...}` references.
+    func passwordStrength() -> PasswordStrength? {
+        let bytes = protectedBytes
+        guard bytes.count > 0 else { return nil }
+        if bytes.withUnsafeBytes({ $0.contains(0x7B) }),
+           bytes.withRevealedString(isFieldReference) { return nil }
+        return .from(bits: bytes.withUnsafeBytes(passwordEntropyBits))
+    }
+}
+
 extension KDBX {
     func passwordIssues(at now: Date) throws -> [UUID: Set<PasswordIssue>] {
         let scanKey = SymmetricKey(size: .bits256)
@@ -28,9 +64,7 @@ extension KDBX {
                 guard let value = entry.strings.first(where: { $0.key == "Password" })?.value else { continue }
                 let password = value.bytes
                 guard password.count > 0 else { continue }
-                if password.withUnsafeBytes({ $0.contains(0x7B) }), password.withRevealedString({
-                    $0.range(of: #"\{REF:[TUPANI]@[TUPANIO]:[^}]+\}"#, options: [.caseInsensitive, .regularExpression]) != nil
-                }) { continue }
+                if password.withUnsafeBytes({ $0.contains(0x7B) }), password.withRevealedString(isFieldReference) { continue }
 
                 // Only a per-scan keyed fingerprint survives this iteration.
                 let fingerprint = password.withUnsafeBytes { bytes in
@@ -55,15 +89,23 @@ extension KDBX {
     }
 }
 
-private func isWeakPassword(_ bytes: UnsafeRawBufferPointer) -> Bool {
+private func isFieldReference(_ text: String) -> Bool {
+    text.range(of: #"\{REF:[TUPANI]@[TUPANIO]:[^}]+\}"#, options: [.caseInsensitive, .regularExpression]) != nil
+}
+
+private func passwordEntropyBits(_ bytes: UnsafeRawBufferPointer) -> Double {
     // Bound zxcvbn's work on very long inputs, as KeePassXC does.
     let count = min(bytes.count, 256)
+    guard count > 0, let baseAddress = bytes.baseAddress else { return 0 }
     return withUnsafeTemporaryAllocation(of: CChar.self, capacity: count + 1) { buffer in
         let base = buffer.baseAddress!
-        memcpy(base, bytes.baseAddress!, count)
+        memcpy(base, baseAddress, count)
         base[count] = 0
         defer { _ = memset_s(base, count + 1, 0, count + 1) }
-        let bits = ZxcvbnMatch(base, nil, nil) * Double(bytes.count) / Double(count)
-        return bits < 75
+        return ZxcvbnMatch(base, nil, nil) * Double(bytes.count) / Double(count)
     }
+}
+
+private func isWeakPassword(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    passwordEntropyBits(bytes) < 75
 }

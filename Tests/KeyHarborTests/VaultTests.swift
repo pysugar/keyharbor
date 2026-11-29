@@ -642,3 +642,105 @@ private let upstreamData = ProcessInfo.processInfo.environment["KEEPASSXC_TEST_D
                                   backups: VaultBackups(directory: s.backups), expectedRoot: UUID())
     }
 }
+
+@Test func moveEntryUpdatesGroupAndPreservesHistoryAndRejectsTrash() async throws {
+    let s = try Scratch()
+    defer { s.clean() }
+    let vault = try s.create()
+    let rootID = await vault.snapshot().rootID
+    let groupA = UUID()
+    let groupB = UUID()
+    _ = try await vault.commit(.addGroup(id: groupA, parent: rootID, name: "Group A"))
+    _ = try await vault.commit(.addGroup(id: groupB, parent: rootID, name: "Group B"))
+
+    var draft = EntryDraft(groupID: groupA)
+    draft.title = "Movable"
+    draft.password = "g?T4m&RH7yXf!E62Zn8@Lw5"
+    _ = try await vault.commit(.add(draft))
+
+    let afterSame = try await vault.commit(.move(entry: draft.id, group: groupA))
+    #expect(afterSame.entries.first { $0.id == draft.id }?.groupID == groupA)
+    #expect(try await vault.detail(draft.id).historyCount == 0)
+
+    let afterMove = try await vault.commit(.move(entry: draft.id, group: groupB))
+    #expect(afterMove.entries.first { $0.id == draft.id }?.groupID == groupB)
+    #expect(afterMove.groupCounts[groupA, default: 0] == 0)
+    #expect(afterMove.groupCounts[groupB] == 1)
+    #expect(try await vault.detail(draft.id).historyCount == 0)
+
+    _ = try await vault.commit(.recycle(draft.id))
+    let trashedIndex = await vault.snapshot()
+    let trashGroup = try #require(trashedIndex.groups.first { $0.inTrash })
+    await #expect(throws: VaultError.self) {
+        try await vault.commit(.move(entry: draft.id, group: trashGroup.id))
+    }
+    _ = try await vault.commit(.restore(draft.id))
+    let restored = try await vault.commit(.favorite(draft.id))
+    #expect(restored.entries.first { $0.id == draft.id }?.groupID == groupB)
+}
+
+@Test func passwordStrengthAndDisplayHelpers() async throws {
+    #expect(PasswordStrength.evaluate("") == nil)
+    #expect(PasswordStrength.evaluate("{REF:P@I:00000000000000000000000000000001}") == nil)
+    let weak = try #require(PasswordStrength.evaluate("123456"))
+    let strong = try #require(PasswordStrength.evaluate("g?T4m&RH7yXf!E62Zn8@Lw5"))
+    #expect(weak <= .weak && strong >= .strong && weak < strong)
+
+    let otp6 = try #require(TimeCode.read("otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                                          at: Date(timeIntervalSince1970: 59)))
+    #expect(otp6.formattedValue == "287 082")
+    let otp8 = try #require(TimeCode.read("otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8",
+                                          at: Date(timeIntervalSince1970: 59)))
+    #expect(otp8.formattedValue == "9428 7082")
+
+    let webRow = EntryRow(id: UUID(), groupID: UUID(), title: "Web", username: "user",
+                          website: "https://www.example.com/login", tags: [], hasOTP: false,
+                          modified: nil, inTrash: false, searchable: true)
+    #expect(webRow.openableURL?.absoluteString == "https://www.example.com/login")
+    #expect(webRow.displayHost == "example.com")
+
+    for invalidURL in ["javascript:alert(1)", "file:///etc/passwd", "not a url", ""] {
+        let badRow = EntryRow(id: UUID(), groupID: UUID(), title: "Bad", username: "",
+                              website: invalidURL, tags: [], hasOTP: false,
+                              modified: nil, inTrash: false, searchable: true)
+        #expect(badRow.openableURL == nil && badRow.displayHost == nil)
+    }
+
+    let s = try Scratch()
+    defer { s.clean() }
+    let vault = try s.create()
+    let rootID = await vault.snapshot().rootID
+    let parentGroup = UUID()
+    let childGroup = UUID()
+    _ = try await vault.commit(.addGroup(id: parentGroup, parent: rootID, name: "Parent"))
+    _ = try await vault.commit(.addGroup(id: childGroup, parent: parentGroup, name: "Child"))
+
+    var e1 = EntryDraft(groupID: parentGroup)
+    e1.title = "E1"
+    e1.password = "123456"
+    e1.tags = ["Favorite"]
+    var e2 = EntryDraft(groupID: childGroup)
+    e2.title = "E2"
+    e2.password = "g?T4m&RH7yXf!E62Zn8@Lw5"
+    var e3 = EntryDraft(groupID: rootID)
+    e3.title = "E3"
+    _ = try await vault.commit(.add(e1))
+    _ = try await vault.commit(.add(e2))
+    _ = try await vault.commit(.add(e3))
+    _ = try await vault.commit(.setOTP(entry: e2.id, uri: "otpauth://totp/E2?secret=GEZDGNBVGY3TQOJQ"))
+    let index = try await vault.commit(.recycle(e3.id))
+
+    #expect(index.activeCount == 2)
+    #expect(index.favoriteCount == 1)
+    #expect(index.otpCount == 1)
+    #expect(index.trashCount == 1)
+    #expect(index.groupCounts[rootID] == 2)
+    #expect(index.groupCounts[parentGroup] == 2)
+    #expect(index.groupCounts[childGroup] == 1)
+    #expect(index.groupByID[childGroup]?.name == "Child")
+
+    let d1 = try await vault.detail(e1.id)
+    let d2 = try await vault.detail(e2.id)
+    #expect(try #require(d1.field("Password")?.passwordStrength()) <= .weak)
+    #expect(try #require(d2.field("Password")?.passwordStrength()) >= .strong)
+}

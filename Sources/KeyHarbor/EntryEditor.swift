@@ -45,17 +45,22 @@ struct EntryEditor: View {
                 Section("登录信息") {
                     TextField("用户名", text: $draft.username)
                     LabeledContent("密码") {
-                        HStack {
-                            MasterPasswordInput(title: "密码", text: $password.value, revealed: showPassword,
-                                                primary: false, contentType: .newPassword, submit: save)
-                            Button { showPassword.toggle() } label: { Image(systemName: showPassword ? "eye.slash" : "eye") }
-                                .buttonStyle(.borderless).help("显示或隐藏密码").accessibilityLabel("显示或隐藏密码")
-                            Button { generator.toggle() } label: { Label("生成…", systemImage: "dice") }
-                                .buttonStyle(.borderless).help("生成密码").accessibilityLabel("生成密码")
-                                .popover(isPresented: $generator, arrowEdge: .bottom) {
-                                    PasswordGeneratorView(model: model, use: { password.value = $0; generator = false },
-                                                          close: { generator = false })
-                                }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                MasterPasswordInput(title: "密码", text: $password.value, revealed: showPassword,
+                                                    primary: false, contentType: .newPassword, submit: save)
+                                Button { showPassword.toggle() } label: { Image(systemName: showPassword ? "eye.slash" : "eye") }
+                                    .buttonStyle(.borderless).help("显示或隐藏密码").accessibilityLabel("显示或隐藏密码")
+                                Button { generator.toggle() } label: { Label("生成…", systemImage: "dice") }
+                                    .buttonStyle(.borderless).help("生成密码").accessibilityLabel("生成密码")
+                                    .popover(isPresented: $generator, arrowEdge: .bottom) {
+                                        PasswordGeneratorView(model: model, use: { password.value = $0; generator = false },
+                                                              close: { generator = false })
+                                    }
+                            }
+                            if !password.value.isEmpty, let strength = PasswordStrength.evaluate(password.value) {
+                                PasswordStrengthBadge(strength: strength)
+                            }
                         }
                     }
                     TextField("网址", text: $draft.website, prompt: Text("https://"))

@@ -50,6 +50,20 @@ public struct EntryRow: Identifiable, Hashable, Sendable {
     public let inTrash: Bool
     public let searchable: Bool
     public var favorite: Bool { tags.contains { $0.caseInsensitiveCompare("Favorite") == .orderedSame } }
+    public var openableURL: URL? { Self.parseOpenableURL(website) }
+    public var displayHost: String? {
+        guard let host = openableURL?.host, !host.isEmpty else { return nil }
+        return host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    public static func parseOpenableURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
 }
 
 public struct VaultTag: Identifiable, Sendable {
@@ -91,8 +105,14 @@ public struct VaultIndex: Sendable {
     public let version: String
     public let rootID: UUID
     public let groups: [VaultGroup]
+    public let groupByID: [UUID: VaultGroup]
     public let entries: [EntryRow]
     public let tags: [VaultTag]
+    public let activeCount: Int
+    public let favoriteCount: Int
+    public let otpCount: Int
+    public let trashCount: Int
+    public let groupCounts: [UUID: Int]
     public let readOnlyReason: String?
     public let canRecycle: Bool
     public let canUpgrade: Bool
@@ -103,6 +123,7 @@ public struct VaultField: Identifiable, Sendable {
     public let key: String
     private let value: KDBX.ProtectedString.Value
     public let concealed: Bool
+    var protectedBytes: SecureBytes { value.bytes }
 
     init(_ field: KDBX.ProtectedString) {
         key = field.key
@@ -157,6 +178,7 @@ public struct EntryDraft: Identifiable, Sendable, Equatable {
 
 public enum VaultChange: Sendable {
     case add(EntryDraft), edit(EntryDraft), favorite(UUID), recycle(UUID), restore(UUID)
+    case move(entry: UUID, group: UUID)
     case addGroup(id: UUID, parent: UUID, name: String)
     case field(entry: UUID, original: String?, key: String, value: String, protected: Bool)
     case setOTP(entry: UUID, uri: String?)
@@ -166,8 +188,8 @@ public enum VaultChange: Sendable {
     var entryID: UUID? {
         switch self {
         case .add(let draft), .edit(let draft): draft.id
-        case .favorite(let id), .recycle(let id), .restore(let id), .field(let id, _, _, _, _),
-             .attach(let id, _), .restoreVersion(let id, _), .setOTP(let id, _): id
+        case .favorite(let id), .recycle(let id), .restore(let id), .move(let id, _),
+             .field(let id, _, _, _, _), .attach(let id, _), .restoreVersion(let id, _), .setOTP(let id, _): id
         case .addGroup: nil
         }
     }

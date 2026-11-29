@@ -17,13 +17,25 @@ struct PasswordGeneratorView: View {
                 Text("易记口令").tag(PasswordStyle.passphrase)
                 Text("PIN 码").tag(PasswordStyle.pin)
             }.pickerStyle(.segmented).labelsHidden()
-            HStack(spacing: 10) {
-                Text(candidate ?? (recipe.style == .random ? "请至少选择一类字符" : "无法读取口令词表"))
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Group {
+                        if let candidate {
+                            Text(SyntaxColoredPassword.attributed(candidate))
+                        } else {
+                            Text(recipe.style == .random ? "请至少选择一类字符" : "无法读取口令词表")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     .font(.system(.title3, design: .monospaced))
                     .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                Button { regenerate() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless).help("重新生成").accessibilityLabel("重新生成")
+                    Button { regenerate() } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.borderless).help("重新生成").accessibilityLabel("重新生成")
+                }
+                if let candidate, let strength = PasswordStrength.evaluate(candidate) {
+                    PasswordStrengthBadge(strength: strength)
+                }
             }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
             switch recipe.style {
             case .random:

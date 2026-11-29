@@ -5,6 +5,8 @@ struct LibraryWindow: View {
     @Bindable var model: LibraryModel
     @FocusState private var searching: Bool
     @State private var visibility: NavigationSplitViewVisibility = .all
+    @State private var dropTargetGroupID: UUID?
+    @State private var pendingRecycle: EntryRow?
 
     var body: some View {
         Group {
@@ -47,6 +49,14 @@ struct LibraryWindow: View {
                         }
                     }
                     .frame(minWidth: 295)
+                    .overlay(alignment: .bottom) {
+                        if let message = model.feedback {
+                            DetailToast(message: message)
+                                .padding(.bottom, 18)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.18), value: model.feedback)
                     .navigationTitle(index.name)
                     .toolbar {
                         ToolbarItemGroup {
@@ -74,12 +84,22 @@ struct LibraryWindow: View {
             case .generator: PasswordGeneratorView(model: model, close: { model.sheet = nil })
             case .otp(let detail): OTPSetupView(model: model, detail: detail)
             case .recovery: VaultRecoveryView(model: model)
+            case .largeType(_, let title, let value):
+                LargeTypeView(title: title, value: value,
+                              copy: { model.copyText(value) },
+                              close: { model.sheet = nil })
             }
         }
         .alert("操作未完成", isPresented: Binding(get: { model.index != nil && model.sheet == nil && model.error != nil },
                                             set: { if !$0 { model.error = nil } })) {
             Button("好") { model.error = nil }
         } message: { Text(model.error ?? "") }
+        .alert("将此条目移到回收站？", isPresented: Binding(get: { pendingRecycle != nil },
+                                                    set: { if !$0 { pendingRecycle = nil } }),
+               presenting: pendingRecycle) { row in
+            Button("取消", role: .cancel) {}
+            Button("移到回收站", role: .destructive) { model.save(.recycle(row.id)) }
+        } message: { row in Text("可以在回收站中恢复「\(row.title)」。") }
         .onChange(of: model.searchRequest) { _, _ in searching = true }
     }
 
@@ -94,14 +114,22 @@ struct LibraryWindow: View {
             }.padding(.horizontal, 16).padding(.vertical, 15)
             List(selection: $model.section) {
                 Section("资料库") {
-                    sideRow("所有条目", "square.grid.2x2", .accentColor, index.entries.filter { !$0.inTrash }.count)
+                    sideRow("所有条目", "square.grid.2x2", .accentColor, index.activeCount)
+                        .overlay { dropHighlight(for: index.rootID) }
+                        .dropDestination(for: String.self) { items, _ in
+                            handleDrop(items, to: index.rootID)
+                        } isTargeted: { targeted in
+                            updateDropTarget(index.rootID, targeted: targeted)
+                        }
                         .tag(LibrarySection.all)
-                    sideRow("收藏", "star", .orange, index.entries.filter { $0.favorite && !$0.inTrash }.count)
+                    sideRow("收藏", "star", .orange, index.favoriteCount)
                         .tag(LibrarySection.favorites)
-                    sideRow("验证码", "timer", .teal, index.entries.filter { $0.hasOTP && !$0.inTrash }.count)
+                    sideRow("验证码", "timer", .teal, index.otpCount)
                         .tag(LibrarySection.codes)
-                    sideRow("回收站", "trash", .secondary, index.entries.filter(\.inTrash).count)
+                    sideRow("回收站", "trash", .secondary, index.trashCount)
                         .tag(LibrarySection.trash)
+                }
+                Section("工具") {
                     Button(action: model.showPasswordHealth) { Label("密码健康检查", systemImage: "checkmark.shield") }
                         .buttonStyle(.plain).disabled(model.busy)
                     Button(action: model.showGenerator) { Label("密码生成器", systemImage: "dice") }
@@ -120,9 +148,20 @@ struct LibraryWindow: View {
                 }
                 Section("群组") {
                     ForEach(index.groups.filter { !$0.inTrash && $0.id != index.rootID }) { group in
-                        Label(group.name, systemImage: "folder")
+                        let count = index.groupCounts[group.id] ?? 0
+                        let label = Label(group.name, systemImage: "folder")
                             .padding(.leading, CGFloat(min(5, max(0, group.ancestors.count - 1))) * 10)
-                            .lineLimit(1).help(group.path).tag(LibrarySection.group(group.id))
+                            .lineLimit(1).help(group.path)
+                        Group {
+                            if count > 0 { label.badge(count) } else { label }
+                        }
+                        .overlay { dropHighlight(for: group.id) }
+                        .dropDestination(for: String.self) { items, _ in
+                            handleDrop(items, to: group.id)
+                        } isTargeted: { targeted in
+                            updateDropTarget(group.id, targeted: targeted)
+                        }
+                        .tag(LibrarySection.group(group.id))
                     }
                     Button(action: model.newGroup) { Label("新建群组…", systemImage: "folder.badge.plus") }
                         .buttonStyle(.plain).foregroundStyle(.secondary).disabled(!model.canEdit)
@@ -197,12 +236,24 @@ struct LibraryWindow: View {
                         EntryAvatar(title: row.title, size: 32)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(row.title).font(.body.weight(.medium)).lineLimit(1)
-                            Text(row.username.isEmpty ? (index.groups.first { $0.id == row.groupID }?.name ?? "") : row.username)
+                            Text(entrySubtitle(row, in: index))
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
-                        Spacer(minLength: 0)
-                        if row.favorite { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.orange) }
-                    }.padding(.vertical, 3).tag(row.id)
+                        Spacer(minLength: 4)
+                        if row.hasOTP {
+                            Image(systemName: "timer").font(.caption2).foregroundStyle(.teal)
+                                .help("已启用验证码")
+                        }
+                        if row.favorite {
+                            Image(systemName: "star.fill").font(.caption2).foregroundStyle(.orange)
+                                .help("已收藏")
+                        }
+                    }
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                    .modifier(ConditionalDraggable(enabled: model.canEdit && !row.inTrash, payload: row.id.uuidString))
+                    .contextMenu { entryContextMenu(row, in: index) }
+                    .tag(row.id)
                 }
                 .listStyle(.inset)
             }
@@ -213,6 +264,95 @@ struct LibraryWindow: View {
                 if model.busy { ProgressView().controlSize(.small) }
                 else if let message = model.feedback { Text(message).lineLimit(1).accessibilityAddTraits(.updatesFrequently) }
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).frame(height: 34)
+        }
+    }
+
+    private func entrySubtitle(_ row: EntryRow, in index: VaultIndex) -> String {
+        let parts = [row.username, row.displayHost ?? ""].filter { !$0.isEmpty }
+        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        return index.groupByID[row.groupID]?.name ?? ""
+    }
+
+    @ViewBuilder
+    private func dropHighlight(for groupID: UUID) -> some View {
+        if dropTargetGroupID == groupID {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.accentColor.opacity(0.14))
+                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 1.5) }
+        }
+    }
+
+    private func updateDropTarget(_ groupID: UUID, targeted: Bool) {
+        if targeted { dropTargetGroupID = groupID }
+        else if dropTargetGroupID == groupID { dropTargetGroupID = nil }
+    }
+
+    private func handleDrop(_ items: [String], to groupID: UUID) -> Bool {
+        guard model.canEdit, let raw = items.first, let entryID = UUID(uuidString: raw) else { return false }
+        model.moveEntry(entryID, to: groupID)
+        return true
+    }
+
+    @ViewBuilder
+    private func entryContextMenu(_ row: EntryRow, in index: VaultIndex) -> some View {
+        if row.inTrash {
+            Button { model.save(.restore(row.id)) } label: {
+                Label("恢复条目", systemImage: "arrow.uturn.backward")
+            }
+            .disabled(!model.canEdit)
+        } else {
+            Button { model.copyUsername(row.id) } label: { Label("复制用户名", systemImage: "person") }
+            Button { model.copyPassword(row.id) } label: { Label("复制密码", systemImage: "key") }
+            if row.hasOTP {
+                Button { model.copyOTP(row.id) } label: { Label("复制验证码", systemImage: "timer") }
+            }
+            if row.openableURL != nil {
+                Button { model.openWebsite(row.id) } label: { Label("打开网址", systemImage: "arrow.up.right.square") }
+            }
+            Divider()
+            Button { model.editEntry(row.id) } label: { Label("编辑条目…", systemImage: "pencil") }
+                .disabled(!model.canEdit)
+            Button { model.save(.favorite(row.id)) } label: {
+                Label(row.favorite ? "取消收藏" : "收藏", systemImage: row.favorite ? "star.slash" : "star")
+            }
+            .disabled(!model.canEdit)
+            if model.canEdit {
+                Menu {
+                    ForEach(index.groups.filter { !$0.inTrash }) { group in
+                        Button {
+                            model.moveEntry(row.id, to: group.id)
+                        } label: {
+                            if group.id == row.groupID {
+                                Label(group.path, systemImage: "checkmark")
+                            } else {
+                                Text(group.path)
+                            }
+                        }
+                        .disabled(group.id == row.groupID)
+                    }
+                } label: {
+                    Label("移动到群组", systemImage: "folder")
+                }
+            }
+            if index.canRecycle && model.canEdit {
+                Divider()
+                Button(role: .destructive) { pendingRecycle = row } label: {
+                    Label("移到回收站…", systemImage: "trash")
+                }
+            }
+        }
+    }
+}
+
+private struct ConditionalDraggable: ViewModifier {
+    let enabled: Bool
+    let payload: String
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.draggable(payload)
+        } else {
+            content
         }
     }
 }
@@ -245,6 +385,7 @@ struct EntryAvatar: View {
             .font(.system(size: size * 0.46, weight: .semibold, design: .rounded))
             .foregroundStyle(tint).frame(width: size, height: size)
             .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: size * 0.25, style: .continuous).strokeBorder(tint.opacity(0.22), lineWidth: 1) }
             .accessibilityHidden(true)
     }
 }

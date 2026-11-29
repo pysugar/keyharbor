@@ -6,6 +6,14 @@ public struct TimeCode: Sendable {
     public let remaining: Int
     public let period: Int
     public let validUntil: Date
+
+    public var formattedValue: String {
+        switch value.count {
+        case 6: "\(value.prefix(3)) \(value.suffix(3))"
+        case 8: "\(value.prefix(4)) \(value.suffix(4))"
+        default: value
+        }
+    }
     public static let secretFields: Set<String> = ["otp", "TOTP Seed", "TimeOtp-Secret-Base32"]
     public static let configurationFields = secretFields.union(["TOTP Settings", "TimeOtp-Period", "TimeOtp-Length", "TimeOtp-Algorithm"])
 
