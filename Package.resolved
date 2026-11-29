@@ -1,6 +1,14 @@
 {
-  "originHash" : "70ea5ba9b9912af8657ec18695e6a456bab5029a42ae21e28e51416a64538f00",
+  "originHash" : "9eb53a0c4bc7c0add244d2da21ca25ece7ebcfa752a2d28a8a4dad7ab8cb3473",
   "pins" : [
+    {
+      "identity" : "kdbxkit",
+      "kind" : "remoteSourceControl",
+      "location" : "git@z.github.com:pysugar/KDBXKit.git",
+      "state" : {
+        "revision" : "3df06dd85230e399c83f949def55e4f3c74de8c6"
+      }
+    },
     {
       "identity" : "swift-argument-parser",
       "kind" : "remoteSourceControl",

@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [.executable(name: "KeyHarbor", targets: ["KeyHarbor"])],
     dependencies: [
-        .package(path: "../KDBXKit")
+        .package(url: "git@z.github.com:pysugar/KDBXKit.git", revision: "3df06dd85230e399c83f949def55e4f3c74de8c6")
     ],
     targets: [
         .target(name: "CZxcvbn"),
