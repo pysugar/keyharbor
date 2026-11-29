@@ -1,0 +1,7 @@
+EFF's Large Wordlist for Passphrases
+Electronic Frontier Foundation, 2016
+https://www.eff.org/dice
+https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+Licensed under Creative Commons Attribution 4.0 International.
+https://creativecommons.org/licenses/by/4.0/
+The dice indices were removed. Word selection uses the system random generator.

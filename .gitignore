@@ -1,0 +1,14 @@
+.*
+~*
+*~
+!.gitignore
+
+
+.build/
+.swiftpm/
+dist/
+.DS_Store
+*.kdbx
+*.keyx
+*.key
+/SESSION_HANDOFF.md

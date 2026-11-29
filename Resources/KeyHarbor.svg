@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="enamel" x1="0" x2="1" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#378896"/><stop offset="1" stop-color="#10394e"/>
+    </linearGradient>
+  </defs>
+  <rect x="65" y="76" width="894" height="890" rx="206" fill="#081f2c" opacity=".12"/>
+  <rect x="65" y="62" width="894" height="890" rx="206" fill="url(#enamel)"/>
+  <rect x="128" y="125" width="768" height="764" rx="157" fill="none" stroke="#d6f5ec" stroke-opacity=".35" stroke-width="12"/>
+  <g transform="rotate(-36 512 510)" fill="#f3fcf9">
+    <path fill-rule="evenodd" d="M437 371a138 138 0 1 0 0 276 138 138 0 1 0 0-276zm-26 81a46 46 0 1 1 0 92 46 46 0 1 1 0-92z"/>
+    <path d="M515 472h192l33 32-20 28h-28v38h-44v-39h-37v44h-44v-44h-52z"/>
+  </g>
+</svg>
