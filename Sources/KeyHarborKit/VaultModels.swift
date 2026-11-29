@@ -173,3 +173,17 @@ public enum VaultChange: Sendable {
     }
 }
 
+extension UUID {
+    /// Byte-reversed mirror UUID matching what KDBXKit 2.0.0 returned for XML `<UUID>`
+    /// elements before the RFC 4122 byte-order fix.
+    var legacyReversedBytes: UUID {
+        let u = uuid
+        return UUID(uuid: (
+            u.15, u.14, u.13, u.12,
+            u.11, u.10, u.9, u.8,
+            u.7, u.6, u.5, u.4,
+            u.3, u.2, u.1, u.0
+        ))
+    }
+}
+

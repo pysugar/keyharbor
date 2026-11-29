@@ -32,11 +32,13 @@ done
 
 notices="$resources/ThirdParty"
 mkdir -p "$notices"
-install -m 644 "$scratch/checkouts/KDBXKit/LICENSE" "$notices/KDBXKit.txt"
+kdbxkit_dir="$scratch/checkouts/KDBXKit"
+[[ -d "$kdbxkit_dir" ]] || kdbxkit_dir="../KDBXKit"
+install -m 644 "$kdbxkit_dir/LICENSE" "$notices/KDBXKit.txt"
 for package in swift-crypto swift-log swift-asn1; do
     install -m 644 "$scratch/checkouts/$package/LICENSE.txt" "$notices/$package.txt"
 done
-install -m 644 "$scratch/checkouts/KDBXKit/Sources/CArgon2/LICENSE" "$notices/Argon2.txt"
+install -m 644 "$kdbxkit_dir/Sources/CArgon2/LICENSE" "$notices/Argon2.txt"
 install -m 644 "$scratch/checkouts/swift-crypto/NOTICE.txt" "$notices/BoringSSL.txt"
 install -m 644 Resources/zxcvbn-NOTICE.txt "$notices/zxcvbn.txt"
 install -m 644 Resources/eff-NOTICE.txt "$notices/eff-wordlist.txt"

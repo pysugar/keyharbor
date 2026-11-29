@@ -60,8 +60,10 @@ public struct VaultBackups: Sendable {
     }
 
     func hasMatchingSnapshot(for source: URL, rootID: UUID, digest: String) -> Bool {
-        let history = History(folder: historyFolder(for: source, rootID: rootID))
-        if history.matchesConfirmed(digest) { return true }
+        if History(folder: historyFolder(for: source, rootID: rootID)).matchesConfirmed(digest) { return true }
+        let legacyRoot = rootID.legacyReversedBytes
+        if legacyRoot != rootID,
+           History(folder: historyFolder(for: source, rootID: legacyRoot)).matchesConfirmed(digest) { return true }
         let legacy = directory.appendingPathComponent(Self.identity(source)).appendingPathExtension("kdbx")
         return (try? Self.checksum(at: legacy)) == digest
     }
@@ -112,30 +114,141 @@ public struct VaultBackups: Sendable {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return [] }
     }
 
-    func withHistory<T>(for source: URL, rootID: UUID, _ operation: (History) throws -> T) throws -> T {
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func ensureDirectory(_ url: URL) throws {
         let fs = FileManager.default
-        let folder = historyFolder(for: source, rootID: rootID)
         do {
-            for item in [directory, folder] {
-                let existed = fs.fileExists(atPath: item.path)
-                try fs.createDirectory(at: item, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                let info = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                guard info.isDirectory == true, info.isSymbolicLink != true else { throw VaultError.backupFailed }
-                if !existed { try AtomicVaultFile.synchronizeDirectory(item.deletingLastPathComponent()) }
-            }
+            let existed = fs.fileExists(atPath: url.path)
+            try fs.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard isRealDirectory(url) else { throw VaultError.backupFailed }
+            if !existed { try AtomicVaultFile.synchronizeDirectory(url.deletingLastPathComponent()) }
         } catch {
             throw VaultError.backupFailed
         }
+    }
+
+    private static func lockDirectory(_ folder: URL) throws -> Int32 {
         // The lock survives snapshot replacement and serializes rotations across app processes.
         let lock = folder.appendingPathComponent(".lock")
         let fd = Darwin.open(lock.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600 as mode_t)
         guard fd >= 0 else { throw VaultError.backupFailed }
-        defer { _ = Darwin.close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw VaultError.backupFailed }
-        while flock(fd, LOCK_EX) != 0 {
-            if errno != EINTR { throw VaultError.backupFailed }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            _ = Darwin.close(fd)
+            throw VaultError.backupFailed
         }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno != EINTR {
+                _ = Darwin.close(fd)
+                throw VaultError.backupFailed
+            }
+        }
+        return fd
+    }
+
+    private static func mergeLegacyHistory(from legacyFolder: URL, into folder: URL) throws {
+        let fs = FileManager.default
+        let files = try fs.contentsOfDirectory(at: legacyFolder, includingPropertiesForKeys: Array(VaultBackup.fileKeys),
+                                               options: [.skipsHiddenFiles])
+        for file in files {
+            let digest = file.deletingPathExtension().lastPathComponent
+            guard isChecksum(digest) else { continue }
+            switch file.pathExtension {
+            case "kdbx":
+                guard (try? checksum(at: file)) == digest else { continue }
+                let destination = folder.appendingPathComponent(file.lastPathComponent)
+                if (try? checksum(at: destination)) == digest {
+                    try fs.removeItem(at: file)
+                } else {
+                    guard rename(file.path, destination.path) == 0 else { throw VaultError.backupFailed }
+                }
+            case "pending-kdbx":
+                guard (try? checksum(at: file)) == digest else { continue }
+                let finalDestination = folder.appendingPathComponent(digest).appendingPathExtension("kdbx")
+                let pendingDestination = folder.appendingPathComponent(file.lastPathComponent)
+                if (try? checksum(at: finalDestination)) == digest || (try? checksum(at: pendingDestination)) == digest {
+                    try fs.removeItem(at: file)
+                } else {
+                    guard rename(file.path, pendingDestination.path) == 0 else { throw VaultError.backupFailed }
+                }
+            default:
+                continue
+            }
+        }
+        let targetLabel = folder.appendingPathComponent(".name")
+        if !fs.fileExists(atPath: targetLabel.path), let legacyName = History.name(in: legacyFolder) {
+            do {
+                try AtomicVaultFile.install(Data(legacyName.utf8), at: targetLabel, createOnly: true)
+            } catch VaultError.alreadyExists {
+            } catch {
+                throw VaultError.backupFailed
+            }
+        }
+        try AtomicVaultFile.synchronizeDirectory(folder)
+    }
+
+    func withHistory<T>(for source: URL, rootID: UUID, _ operation: (History) throws -> T) throws -> T {
+        let fs = FileManager.default
+        try Self.ensureDirectory(directory)
+        let folder = historyFolder(for: source, rootID: rootID)
+        let legacyRoot = rootID.legacyReversedBytes
+        let legacyFolder = legacyRoot != rootID ? historyFolder(for: source, rootID: legacyRoot) : nil
+
+        // Fast path: rename the pre-RFC-4122 lineage directory before creating or locking the canonical folder.
+        var migrated = false
+        if let legacyFolder, Self.isRealDirectory(legacyFolder), !fs.fileExists(atPath: folder.path) {
+            do {
+                let legacyFD = try Self.lockDirectory(legacyFolder)
+                defer { _ = Darwin.close(legacyFD) }
+                if Self.isRealDirectory(legacyFolder), !fs.fileExists(atPath: folder.path) {
+                    if rename(legacyFolder.path, folder.path) == 0 {
+                        migrated = true
+                        try AtomicVaultFile.synchronizeDirectory(directory)
+                    } else if errno != EEXIST && errno != ENOTEMPTY && errno != ENOENT {
+                        throw VaultError.backupFailed
+                    }
+                }
+            } catch let error as VaultError {
+                throw error
+            } catch {
+                throw VaultError.backupFailed
+            }
+        }
+
+        try Self.ensureDirectory(folder)
+        let fd = try Self.lockDirectory(folder)
+        defer { _ = Darwin.close(fd) }
+
+        // Fallback merge if both folders existed (strict lock order: canonical folder -> legacy folder).
+        if !migrated, let legacyFolder, Self.isRealDirectory(legacyFolder) {
+            do {
+                let legacyFD = try Self.lockDirectory(legacyFolder)
+                var legacyOpen = true
+                defer { if legacyOpen { _ = Darwin.close(legacyFD) } }
+                if Self.isRealDirectory(legacyFolder) {
+                    try Self.mergeLegacyHistory(from: legacyFolder, into: folder)
+                    let remaining = try fs.contentsOfDirectory(at: legacyFolder, includingPropertiesForKeys: nil,
+                                                               options: [.skipsHiddenFiles])
+                    if remaining.isEmpty {
+                        _ = Darwin.close(legacyFD)
+                        legacyOpen = false
+                        try? fs.removeItem(at: legacyFolder.appendingPathComponent(".name"))
+                        try? fs.removeItem(at: legacyFolder.appendingPathComponent(".lock"))
+                        _ = rmdir(legacyFolder.path)
+                        try AtomicVaultFile.synchronizeDirectory(directory)
+                    }
+                }
+            } catch let error as VaultError {
+                throw error
+            } catch {
+                throw VaultError.backupFailed
+            }
+        }
+
         let label = folder.appendingPathComponent(".name")
         if !fs.fileExists(atPath: label.path) {
             try? AtomicVaultFile.install(Data(source.deletingPathExtension().lastPathComponent.utf8), at: label, createOnly: true)

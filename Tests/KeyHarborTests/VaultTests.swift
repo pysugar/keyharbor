@@ -170,7 +170,9 @@ func cli(_ args: [String], input: [String]) throws -> Data {
     process.standardOutput = stdout
     process.standardError = FileHandle.nullDevice
     try process.run()
-    try stdin.fileHandleForWriting.write(contentsOf: Data((input.joined(separator: "\n") + "\n").utf8))
+    if !input.isEmpty {
+        try stdin.fileHandleForWriting.write(contentsOf: Data((input.joined(separator: "\n") + "\n").utf8))
+    }
     try stdin.fileHandleForWriting.close()
     let data = stdout.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
@@ -450,4 +452,193 @@ private let upstreamData = ProcessInfo.processInfo.environment["KEEPASSXC_TEST_D
     #expect(clipboard.copy("clears-on-lock", seconds: 30))
     clipboard.clearOwned()
     #expect(board.string(forType: .string) == nil)
+}
+
+@Test func xmlV2KeyxAndV1KeyFilesInteropWithKeePassXC() async throws {
+    let s = try Scratch()
+    defer { s.clean() }
+
+    let keyxURL = s.dir.appendingPathComponent("fixture.keyx")
+    let keyxXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <KeyFile>
+            <Meta>
+                <Version>2.0</Version>
+            </Meta>
+            <Key>
+                <Data Hash="630DCD29">
+                    00010203 04050607 08090A0B 0C0D0E0F
+                    10111213 14151617 18191A1B 1C1D1E1F
+                </Data>
+            </Key>
+        </KeyFile>
+        """
+    try Data(keyxXML.utf8).write(to: keyxURL)
+
+    let v1KeyURL = s.dir.appendingPathComponent("fixture-v1.key")
+    let v1XML = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <KeyFile>
+            <Meta><Version>1.0</Version></Meta>
+            <Key>
+                <Data>AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=</Data>
+            </Key>
+        </KeyFile>
+        """
+    try Data(v1XML.utf8).write(to: v1KeyURL)
+
+    let vault = try VaultSession.create(s.file, password: s.key, keyFile: keyxURL, backups: s.backups)
+    var entry = EntryDraft(groupID: await vault.snapshot().rootID)
+    entry.title = "Keyx Entry"
+    entry.password = "fixture-keyx-pw"
+    _ = try await vault.commit(.add(entry))
+    let reopened = try VaultSession.open(s.file, password: s.key, keyFile: keyxURL, backups: s.backups)
+    #expect(try await reopened.detail(entry.id).field("Password")?.reveal() == entry.password)
+
+    let keyOnlyDB = s.dir.appendingPathComponent("keyx-only.kdbx")
+    let keyOnlyVault = try VaultSession.create(keyOnlyDB, password: nil, keyFile: keyxURL, backups: s.backups)
+    var keyOnlyEntry = EntryDraft(groupID: await keyOnlyVault.snapshot().rootID)
+    keyOnlyEntry.title = "Keyx Only"
+    keyOnlyEntry.password = "fixture-keyx-only"
+    _ = try await keyOnlyVault.commit(.add(keyOnlyEntry))
+    let reopenedKeyOnly = try VaultSession.open(keyOnlyDB, password: nil, keyFile: keyxURL, backups: s.backups)
+    #expect(try await reopenedKeyOnly.detail(keyOnlyEntry.id).field("Password")?.reveal() == keyOnlyEntry.password)
+
+    let v1DB = s.dir.appendingPathComponent("v1-key.kdbx")
+    _ = try VaultSession.create(v1DB, password: s.key, keyFile: v1KeyURL, backups: s.backups)
+    _ = try VaultSession.open(v1DB, password: s.key, keyFile: v1KeyURL, backups: s.backups)
+
+    let badHashKeyx = s.dir.appendingPathComponent("bad-hash.keyx")
+    try Data(keyxXML.replacingOccurrences(of: "630DCD29", with: "DEADBEEF").utf8).write(to: badHashKeyx)
+    #expect(throws: VaultError.self) {
+        try VaultSession.open(s.file, password: s.key, keyFile: badHashKeyx, backups: s.backups)
+    }
+
+    let badHexKeyx = s.dir.appendingPathComponent("bad-hex.keyx")
+    let badHexXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <KeyFile>
+            <Meta><Version>2.0</Version></Meta>
+            <Key>
+                <Data Hash="630DCD29">00010203</Data>
+            </Key>
+        </KeyFile>
+        """
+    try Data(badHexXML.utf8).write(to: badHexKeyx)
+    #expect(throws: VaultError.self) {
+        try VaultSession.create(s.dir.appendingPathComponent("rejected.kdbx"), password: s.key, keyFile: badHexKeyx, backups: s.backups)
+    }
+
+    if cliURL != nil {
+        let output = try cli(["show", "-q", "-k", keyxURL.path, "-a", "Password", s.file.path, entry.title], input: [s.key])
+        #expect(output == Data((entry.password + "\n").utf8))
+
+        let keyOnlyOutput = try cli(["show", "-q", "--no-password", "-k", keyxURL.path, "-a", "Password", keyOnlyDB.path, keyOnlyEntry.title],
+                                    input: [])
+        #expect(keyOnlyOutput == Data((keyOnlyEntry.password + "\n").utf8))
+
+        let kpxcDB = s.dir.appendingPathComponent("from-kpxc-keyx.kdbx")
+        try cli(["db-create", "-q", "-p", "-t", "100", "--set-key-file", keyxURL.path, kpxcDB.path], input: [s.key, s.key])
+        try cli(["add", "-q", "-k", keyxURL.path, "-p", kpxcDB.path, "FromKPXC"], input: [s.key, "from-kpxc-pw"])
+        let openedFromKPXC = try VaultSession.open(kpxcDB, password: s.key, keyFile: keyxURL, backups: s.backups)
+        let kpxcRow = try #require(await openedFromKPXC.snapshot().entries.first { $0.title == "FromKPXC" })
+        #expect(try await openedFromKPXC.detail(kpxcRow.id).field("Password")?.reveal() == "from-kpxc-pw")
+    }
+}
+
+@Test(.enabled(if: cliURL != nil)) func entryUUIDsMatchKeePassXCInRFC4122Order() async throws {
+    let s = try Scratch()
+    defer { s.clean() }
+    let vault = try s.create()
+    var draft = EntryDraft(groupID: await vault.snapshot().rootID)
+    draft.title = "KH Entry"
+    draft.password = "pw-kh"
+    _ = try await vault.commit(.add(draft))
+
+    let shown = String(decoding: try cli(["show", "-q", s.file.path, draft.title], input: [s.key]), as: UTF8.self)
+    #expect(shown.lowercased().contains("uuid: {\(draft.id.uuidString.lowercased())}"))
+
+    try cli(["add", "-q", "-p", s.file.path, "KPXC Entry"], input: [s.key, "pw-kpxc"])
+    let kpxcShown = String(decoding: try cli(["show", "-q", s.file.path, "KPXC Entry"], input: [s.key]), as: UTF8.self)
+    let uuidLine = try #require(kpxcShown.split(separator: "\n").first { $0.hasPrefix("Uuid:") })
+    let rawUUID = uuidLine.replacingOccurrences(of: "Uuid:", with: "").trimmingCharacters(in: CharacterSet(charactersIn: " {}"))
+    let expectedUUID = try #require(UUID(uuidString: rawUUID))
+
+    let reopened = try s.open()
+    let row = try #require(await reopened.snapshot().entries.first { $0.title == "KPXC Entry" })
+    #expect(row.id == expectedUUID)
+}
+
+@Test(.enabled(if: cliURL != nil)) func kdfCipherAndNonStandardHeaderInterop() async throws {
+    let s = try Scratch()
+    defer { s.clean() }
+
+    func randomBytes(_ count: Int) -> Data {
+        Data((0..<count).map { _ in UInt8.random(in: 0...255) })
+    }
+
+    let variants: [(label: String, encryption: Header.EncryptionAlgorithm, kdf: KDFParameters)] = [
+        ("aeskdf-aes", .AES256CBC, .aes(.init(salt: randomBytes(32), rounds: 10_000), additional: [:])),
+        ("argon2d-chacha", .ChaCha20, .argon2d(.init(version: .v1_3, salt: randomBytes(32), iterations: 2, memory: 1 << 20, parallelism: 1),
+                                               additional: [:])),
+        ("argon2id-chacha", .ChaCha20, .argon2id(.init(version: .v1_3, salt: randomBytes(32), iterations: 2, memory: 1 << 20, parallelism: 1),
+                                                 additional: [:]))
+    ]
+
+    for variant in variants {
+        let vaultURL = s.dir.appendingPathComponent("\(variant.label).kdbx")
+        var content = KDBXContent.makeEmpty(databaseName: variant.label, generator: "KeyHarborTests")
+        let nonceCount = variant.encryption == .AES256CBC ? 16 : 12
+        content.header = Header(
+            formatVersion: .v4_1,
+            encryptionAlgorithm: variant.encryption,
+            compressionAlgorithm: .gzip,
+            masterSalt: randomBytes(32),
+            encryptionNonce: randomBytes(nonceCount),
+            kdfParameters: variant.kdf,
+            publicCustomData: [:]
+        )
+        content.database.root.group.entries = [
+            .init(uuid: UUID(), strings: [
+                .init(key: "Title", value: .regular("Matrix")),
+                .init(key: "Password", value: .innerProtected("initial"))
+            ])
+        ]
+        let stream = OutputStream(toMemory: ())
+        stream.open()
+        try KDBXWriter(to: stream).write(content, unlockData: UnlockData(masterPassword: s.key))
+        let bytes = try #require(stream.property(forKey: .dataWrittenToMemoryStreamKey) as? Data)
+        stream.close()
+        try bytes.write(to: vaultURL)
+
+        let session = try VaultSession.open(vaultURL, password: s.key, backups: s.backups)
+        let id = try #require(await session.snapshot().entries.first?.id)
+        var draft = try await EntryDraft(detail: session.detail(id))
+        let updatedPassword = "edited-\(variant.label)"
+        draft.password = updatedPassword
+        _ = try await session.commit(.edit(draft))
+
+        let output = try cli(["show", "-q", "-a", "Password", vaultURL.path, "Matrix"], input: [s.key])
+        #expect(output == Data((updatedPassword + "\n").utf8))
+    }
+}
+
+@Test func touchIDLegacyReversedRootIDCompatibility() async throws {
+    let s = try Scratch()
+    defer { s.clean() }
+    let vault = try s.create()
+    let rootID = await vault.snapshot().rootID
+    #expect(rootID != rootID.legacyReversedBytes)
+    #expect(VaultSession.matchesRootID(rootID, expected: rootID))
+    #expect(VaultSession.matchesRootID(rootID, expected: rootID.legacyReversedBytes))
+    #expect(!VaultSession.matchesRootID(rootID, expected: UUID()))
+
+    let opened = try VaultSession.open(s.file, key: UnlockData(masterPassword: s.key), supportsTouchID: true,
+                                       backups: VaultBackups(directory: s.backups), expectedRoot: rootID.legacyReversedBytes)
+    #expect(await opened.snapshot().rootID == rootID)
+
+    #expect(throws: TouchIDStore.Failure.invalidRecord) {
+        _ = try VaultSession.open(s.file, key: UnlockData(masterPassword: s.key), supportsTouchID: true,
+                                  backups: VaultBackups(directory: s.backups), expectedRoot: UUID())
+    }
 }

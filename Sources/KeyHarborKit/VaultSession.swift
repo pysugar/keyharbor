@@ -31,12 +31,18 @@ public actor VaultSession {
                         backups: backupStore(backups))
     }
 
-    private static func open(_ file: URL, key: UnlockData, supportsTouchID: Bool, backups: VaultBackups,
-                             expectedRoot: UUID? = nil) throws -> VaultSession {
+    static func matchesRootID(_ actual: UUID, expected: UUID) -> Bool {
+        actual == expected || actual.legacyReversedBytes == expected
+    }
+
+    static func open(_ file: URL, key: UnlockData, supportsTouchID: Bool, backups: VaultBackups,
+                     expectedRoot: UUID? = nil) throws -> VaultSession {
         let url = file.standardizedFileURL.resolvingSymlinksInPath()
         let bytes = try readCoordinated(url)
         let content = try decode(bytes, key: key)
-        if let expectedRoot, content.database.root.group.uuid != expectedRoot { throw TouchIDStore.Failure.invalidRecord }
+        if let expectedRoot, !Self.matchesRootID(content.database.root.group.uuid, expected: expectedRoot) {
+            throw TouchIDStore.Failure.invalidRecord
+        }
         return finishOpening(url, key: key, supportsTouchID: supportsTouchID, backups: backups, content: content, bytes: bytes)
     }
 
@@ -104,9 +110,17 @@ public actor VaultSession {
                                                 backups: URL? = nil) async throws -> VaultSession {
         let credential = try await store.recover(file, context: context)
         do {
-            return try await Task.detached(priority: .userInitiated) {
+            let session = try await Task.detached(priority: .userInitiated) {
                 try open(file, key: credential.key, supportsTouchID: true, backups: backupStore(backups), expectedRoot: credential.id)
             }.value
+            let actualRoot = await session.snapshot().rootID
+            if credential.id != actualRoot, credential.id == actualRoot.legacyReversedBytes {
+                // Best-effort upgrade of a legacy byte-reversed Touch ID record to the canonical RFC 4122 root UUID.
+                if let upgraded = try? await session.touchIDRecord() {
+                    try? store.install(upgraded, for: file)
+                }
+            }
+            return session
         }
         catch VaultError.wrongCredentials { throw TouchIDStore.Failure.invalidRecord }
     }

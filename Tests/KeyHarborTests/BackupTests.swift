@@ -336,3 +336,119 @@ private func commitIfCurrent(_ draft: EntryDraft, in session: VaultSession) asyn
     #expect(try Data(contentsOf: destination) == Data(contentsOf: legacy))
     #expect(!FileManager.default.fileExists(atPath: fixture.file.path))
 }
+
+@Test func legacyReversedRootIDBackupsRecognizedWithoutWriteAndMigratedOnSave() async throws {
+    let fixture = try Scratch()
+    defer { fixture.clean() }
+    let vault = try fixture.create()
+    let rootID = await vault.snapshot().rootID
+    let initialBytes = try Data(contentsOf: fixture.file)
+    let initialDigest = VaultBackups.checksum(initialBytes)
+    let fs = FileManager.default
+
+    let pathChecksum = VaultBackups.checksum(Data(fixture.file.standardizedFileURL.resolvingSymlinksInPath().path.utf8))
+    let canonicalFolder = fixture.backups.appendingPathComponent(
+        pathChecksum + "-" + VaultBackups.checksum(Data(rootID.uuidString.utf8)),
+        isDirectory: true
+    )
+    let legacyFolder = fixture.backups.appendingPathComponent(
+        pathChecksum + "-" + VaultBackups.checksum(Data(rootID.legacyReversedBytes.uuidString.utf8)),
+        isDirectory: true
+    )
+    try fs.moveItem(at: canonicalFolder, to: legacyFolder)
+    try? fs.removeItem(at: legacyFolder.appendingPathComponent(".lock"))
+
+    let beforeItems = try fs.contentsOfDirectory(at: legacyFolder, includingPropertiesForKeys: [.contentModificationDateKey])
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    let beforeMtimes = try beforeItems.map { try $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+
+    let reopened = try fixture.open()
+    #expect(await !reopened.backupNeedsAttention)
+    #expect(!fs.fileExists(atPath: canonicalFolder.path))
+    #expect(!fs.fileExists(atPath: legacyFolder.appendingPathComponent(".lock").path))
+    let afterItems = try fs.contentsOfDirectory(at: legacyFolder, includingPropertiesForKeys: [.contentModificationDateKey])
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    let afterMtimes = try afterItems.map { try $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+    #expect(afterItems.map(\.lastPathComponent) == beforeItems.map(\.lastPathComponent))
+    #expect(afterMtimes == beforeMtimes)
+
+    let store = VaultBackups(directory: fixture.backups)
+    #expect(try store.versions(for: fixture.file).count == 1)
+
+    var draft = EntryDraft(groupID: rootID)
+    draft.title = "Migrated"
+    _ = try await reopened.commit(.add(draft))
+
+    #expect(!fs.fileExists(atPath: legacyFolder.path))
+    #expect(fs.fileExists(atPath: canonicalFolder.path))
+    let versions = try store.versions(for: fixture.file)
+    #expect(versions.count == 2 && versions.allSatisfy { $0.status == .confirmed })
+    let expectedDigests: Set<String> = [initialDigest, VaultBackups.checksum(try Data(contentsOf: fixture.file))]
+    #expect(Set(versions.compactMap(\.checksum)) == expectedDigests)
+}
+
+@Test func splitCanonicalAndLegacyBackupFoldersMergeCleanlyAndRespectRotation() async throws {
+    let fixture = try Scratch()
+    defer { fixture.clean() }
+    let vault = try fixture.create()
+    let rootID = await vault.snapshot().rootID
+    var draft = EntryDraft(groupID: rootID)
+    draft.title = "First"
+    _ = try await vault.commit(.add(draft))
+    let afterAddBytes = try Data(contentsOf: fixture.file)
+    let afterAddDigest = VaultBackups.checksum(afterAddBytes)
+
+    let donor = fixture.dir.appendingPathComponent("Donor.kdbx")
+    let donorBackups = fixture.dir.appendingPathComponent("donor-backups")
+    try FileManager.default.copyItem(at: fixture.file, to: donor)
+    let donorSession = try VaultSession.open(donor, password: fixture.key, backups: donorBackups)
+    draft.notes = "Older distinct"
+    _ = try await donorSession.commit(.edit(draft))
+    let olderBytes = try Data(contentsOf: donor)
+    let olderDigest = VaultBackups.checksum(olderBytes)
+    draft.notes = "Pending distinct"
+    _ = try await donorSession.commit(.edit(draft))
+    let pendingBytes = try Data(contentsOf: donor)
+    let pendingDigest = VaultBackups.checksum(pendingBytes)
+
+    let fs = FileManager.default
+    let pathChecksum = VaultBackups.checksum(Data(fixture.file.standardizedFileURL.resolvingSymlinksInPath().path.utf8))
+    let canonicalFolder = fixture.backups.appendingPathComponent(
+        pathChecksum + "-" + VaultBackups.checksum(Data(rootID.uuidString.utf8)),
+        isDirectory: true
+    )
+    let legacyFolder = fixture.backups.appendingPathComponent(
+        pathChecksum + "-" + VaultBackups.checksum(Data(rootID.legacyReversedBytes.uuidString.utf8)),
+        isDirectory: true
+    )
+    try fs.createDirectory(at: legacyFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try afterAddBytes.write(to: legacyFolder.appendingPathComponent(afterAddDigest).appendingPathExtension("kdbx"))
+    try olderBytes.write(to: legacyFolder.appendingPathComponent(olderDigest).appendingPathExtension("kdbx"))
+    try pendingBytes.write(to: legacyFolder.appendingPathComponent(pendingDigest).appendingPathExtension("pending-kdbx"))
+    try Data("LegacyName".utf8).write(to: legacyFolder.appendingPathComponent(".name"))
+
+    draft.notes = "Merge trigger"
+    _ = try await vault.commit(.edit(draft))
+    let afterMergeDigest = VaultBackups.checksum(try Data(contentsOf: fixture.file))
+
+    #expect(!fs.fileExists(atPath: legacyFolder.path))
+    let store = VaultBackups(directory: fixture.backups)
+    let merged = try store.versions(for: fixture.file)
+    let confirmed = merged.filter { $0.status == .confirmed }
+    let pending = merged.filter { $0.status == .interrupted }
+    #expect(confirmed.count == 4)
+    #expect(Set(confirmed.compactMap(\.checksum)).count == 4)
+    #expect(confirmed.compactMap(\.checksum).contains(olderDigest))
+    #expect(confirmed.compactMap(\.checksum).contains(afterAddDigest))
+    #expect(confirmed.compactMap(\.checksum).contains(afterMergeDigest))
+    #expect(pending.map(\.checksum) == [pendingDigest])
+    #expect(merged.allSatisfy { $0.file.deletingLastPathComponent().standardizedFileURL == canonicalFolder.standardizedFileURL })
+
+    for revision in 0..<VaultBackups.retainedVersions {
+        draft.notes = "Rotation \(revision)"
+        _ = try await vault.commit(.edit(draft))
+    }
+    let trimmed = try store.versions(for: fixture.file).filter { $0.status == .confirmed }
+    #expect(trimmed.count == VaultBackups.retainedVersions)
+    #expect(trimmed.allSatisfy { $0.file.deletingLastPathComponent().standardizedFileURL == canonicalFolder.standardizedFileURL })
+}
